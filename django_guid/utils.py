@@ -2,6 +2,8 @@ import logging
 import uuid
 from typing import TYPE_CHECKING, Optional, Union
 
+from django.http.request import HttpHeaders
+
 from django_guid.config import settings
 
 if TYPE_CHECKING:
@@ -11,13 +13,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger('django_guid')
 
 
+def _get_header_from_meta(request: 'HttpRequest', header_name: str) -> Optional[str]:
+    """
+    Look up an HTTP header from `request.META` without accessing `request.headers`,
+    avoiding premature caching of the immutable `HttpHeaders` mapping so downstream
+    middlewares can still add or override headers via `request.META`.
+    """
+    meta = getattr(request, 'META', None)
+    if meta is None:
+        return request.headers.get(header_name)
+    return HttpHeaders(meta).get(header_name)
+
+
 def get_correlation_id_from_header(request: 'HttpRequest') -> str:
     """
     Returns either the provided GUID or a new one depending on if the provided GUID is valid or not.
     :param request: HttpRequest object
     :return: GUID
     """
-    given_guid: str = str(request.headers.get(settings.guid_header_name))
+    given_guid: str = str(_get_header_from_meta(request, settings.guid_header_name))
     if not settings.validate_guid:
         logger.debug('Returning ID from header without validating it as a GUID')
         return given_guid
@@ -41,7 +55,7 @@ def get_id_from_header(request: 'HttpRequest') -> str:
     :param request: HttpRequest object
     :return: GUID
     """
-    header: str = request.headers.get(settings.guid_header_name)  # Case insensitive headers.get added in Django2.2
+    header: Optional[str] = _get_header_from_meta(request, settings.guid_header_name)
     if header:
         logger.info('%s found in the header', settings.guid_header_name)
         request.correlation_id = get_correlation_id_from_header(request)
