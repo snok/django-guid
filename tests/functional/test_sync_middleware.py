@@ -1,11 +1,15 @@
 from copy import deepcopy
 
 from django.core.exceptions import ImproperlyConfigured
-from django.test import override_settings
+from django.http import HttpResponse
+from django.test import AsyncRequestFactory, RequestFactory, override_settings
 
 import pytest
 
 from django_guid.config import Settings
+from django_guid.context import guid
+from django_guid.middleware import guid_middleware
+from django_guid.utils import get_id_from_header
 
 
 @pytest.mark.parametrize(
@@ -307,3 +311,63 @@ def test_url_ignored(client, caplog):
             ('Received signal `request_finished`, clearing guid', None),
         ]
         assert [(x.message, x.correlation_id) for x in caplog.records] == expected
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_downstream_middleware_can_modify_request_headers(asynchronous):
+    """
+    Reading the GUID header in guid_middleware should not prematurely cache
+    `request.headers`, so downstream middlewares can still add or override
+    HTTP headers via `request.META`.
+    """
+    observed = {}
+
+    def downstream_middleware(request):
+        request.META['HTTP_X_CUSTOM_HEADER'] = 'custom-value'
+        request.META['HTTP_X_EXISTING_HEADER'] = 'overridden'
+        observed['custom'] = request.headers.get('X-Custom-Header')
+        observed['existing'] = request.headers.get('X-Existing-Header')
+        return HttpResponse('ok')
+
+    async def async_downstream_middleware(request):
+        return downstream_middleware(request)
+
+    factory = AsyncRequestFactory() if asynchronous else RequestFactory()
+    request = factory.get(
+        '/', headers={'Correlation-ID': 'd4f7b5c0-6e8d-4f8f-9c2d-1a2b3c4d5e6f', 'X-Existing-Header': 'original'}
+    )
+    token = guid.set(None)
+    try:
+        if asynchronous:
+            response = await guid_middleware(async_downstream_middleware)(request)
+        else:
+            response = guid_middleware(downstream_middleware)(request)
+    finally:
+        guid.reset(token)
+    assert response.status_code == 200
+    assert observed['custom'] == 'custom-value'
+    assert observed['existing'] == 'overridden'
+    assert response['Correlation-ID'] == 'd4f7b5c0-6e8d-4f8f-9c2d-1a2b3c4d5e6f'
+
+
+@pytest.mark.parametrize(
+    'header_name,meta_entries,expected',
+    [
+        ('cOrReLaTiOn_Id', [('HTTP_CORRELATION_ID', 'custom-id')], 'custom-id'),
+        ('Correlation-ID', [('HTTP_Correlation-ID', 'first'), ('HTTP_CORRELATION_ID', 'last')], 'last'),
+        ('content_type', [('CONTENT_TYPE', 'first'), ('HTTP_CONTENT_TYPE', 'last')], 'last'),
+        ('CONTENT-LENGTH', [('HTTP_CONTENT_LENGTH', 'first'), ('CONTENT_LENGTH', 'last')], 'last'),
+    ],
+)
+@pytest.mark.parametrize('request_factory', [RequestFactory, AsyncRequestFactory])
+def test_guid_header_lookup_preserves_django_header_normalization(
+    header_name, meta_entries, expected, request_factory, monkeypatch
+):
+    request = request_factory().get('/')
+    request.META = dict(meta_entries)
+    assert 'headers' not in request.__dict__
+    with override_settings(DJANGO_GUID={'GUID_HEADER_NAME': header_name, 'VALIDATE_GUID': False}):
+        monkeypatch.setattr('django_guid.utils.settings', Settings())
+        actual = get_id_from_header(request)
+    assert actual == expected
+    assert 'headers' not in request.__dict__
